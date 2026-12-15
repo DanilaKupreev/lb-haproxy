@@ -1,0 +1,28 @@
+#cloud-config
+hostname: ${hostname}
+manage_etc_hosts: true
+
+users:
+  - name: admin
+    groups: sudo
+    shell: /bin/bash
+    sudo: ['ALL=(ALL) NOPASSWD:ALL']
+    lock_passwd: false
+
+chpasswd:
+  list: |
+    root:${vm_password}
+    admin:${vm_password}
+  expire: false
+
+ssh_pwauth: true
+
+packages:
+  - python3
+  - ufw
+
+runcmd:
+  %{ for cidr in admin_ssh_cidrs ~}
+  - ufw allow from ${cidr} to any port 22 proto tcp
+  %{ endfor ~}
+  - ufw --force enable

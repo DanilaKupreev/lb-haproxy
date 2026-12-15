@@ -1,0 +1,14 @@
+# OpenTofu / Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+
+# Ansible (там лежат пароли в открытом виде)
+hosts.ini
+*.retry
+
+# Системный мусор
+.DS_Store
