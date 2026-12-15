@@ -1,0 +1,56 @@
+---
+- name: Установка и настройка лёгкого прокси (Tinyproxy)
+  hosts: lb
+  become: yes
+  vars:
+    proxy_port: 8888
+    # Подсети, которым разрешено ходить в интернет через этот прокси
+    proxy_allowed_cidrs:
+      - "192.168.22.0/24"
+      - "172.18.40.0/24"
+      - "10.100.10.0/24"
+
+  tasks:
+    - name: Установка Tinyproxy
+      apt:
+        name: tinyproxy
+        state: present
+        update_cache: yes
+
+    - name: Открыть порт прокси (8888) только для внутренних подсетей
+      ufw:
+        rule: allow
+        port: "{{ proxy_port }}"
+        proto: tcp
+        src: "{{ item }}"
+      loop: "{{ proxy_allowed_cidrs }}"
+
+    - name: Конфигурация Tinyproxy
+      copy:
+        dest: /etc/tinyproxy/tinyproxy.conf
+        content: |
+          User tinyproxy
+          Group tinyproxy
+          Port {{ proxy_port }}
+          Listen 0.0.0.0
+          Timeout 600
+          DefaultErrorFile "/usr/share/tinyproxy/default.html"
+          StatFile "/usr/share/tinyproxy/stats.html"
+          LogFile "/var/log/tinyproxy/tinyproxy.log"
+          LogLevel Info
+          PidFile "/run/tinyproxy/tinyproxy.pid"
+          MaxClients 100
+          {% for cidr in proxy_allowed_cidrs %}
+          Allow {{ cidr }}
+          {% endfor %}
+          DisableViaHeader Yes
+          ConnectPort 443
+          ConnectPort 80
+      notify: Restart Tinyproxy
+
+  handlers:
+    - name: Restart Tinyproxy
+      service:
+        name: tinyproxy
+        state: restarted
+        enabled: yes
