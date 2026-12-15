@@ -1,0 +1,155 @@
+---
+- name: Установка и настройка HAProxy (Веб + Почта на 2 воркера)
+  hosts: lb
+  become: yes
+  vars:
+    # IP-адреса твоих двух воркеров
+    worker_1_ip: "192.168.22.43"
+    worker_2_ip: "192.168.22.42"
+
+    # Включить ли передачу реального IP клиента (PROXY protocol v2) на почтовые воркеры?
+    # Поставь false, если Postfix/Dovecot на воркерах еще не настроены на прием proxy-protocol
+    mail_proxy_protocol: true
+
+    # Какие порты открыть наружу в UFW для HAProxy
+    haproxy_public_ports:
+      - "80"
+      - "443"
+      - "25"
+      - "465"
+      - "587"
+      - "993"
+
+    # Доверенные подсети для доступа к веб-статистике (:8404/stats)
+    admin_cidrs:
+      - "172.18.40.0/24"
+      - "10.100.10.0/24"
+
+    # Логин и пароль для страницы статистики HAProxy
+    stats_user: "admin"
+    stats_pass: "HaproxyZT,e"
+
+  tasks:
+    - name: Установка HAProxy
+      apt:
+        name: haproxy
+        state: present
+        update_cache: yes
+
+    - name: Открыть порты балансировщика наружу в UFW
+      ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: "{{ haproxy_public_ports }}"
+
+    - name: Открыть порт статистики HAProxy (8404) только для админских подсетей
+      ufw:
+        rule: allow
+        port: "8404"
+        proto: tcp
+        src: "{{ item }}"
+      loop: "{{ admin_cidrs }}"
+
+    - name: Генерация конфигурации /etc/haproxy/haproxy.cfg
+      copy:
+        dest: /etc/haproxy/haproxy.cfg
+        validate: 'haproxy -c -f %s'
+        content: |
+          global
+              log /dev/log local0
+              log /dev/log local1 notice
+              chroot /var/lib/haproxy
+              stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+              stats timeout 30s
+              user haproxy
+              group haproxy
+              daemon
+
+          defaults
+              log     global
+              mode    tcp
+              option  tcplog
+              option  dontlognull
+              timeout connect 10s
+              timeout client  5m
+              timeout server  5m
+
+          # ==========================================
+          # ВЕБ-СТАТИСТИКА (http://82.179.130)
+          # ==========================================
+          listen stats
+              bind *:8404
+              mode http
+              stats enable
+              stats uri /stats
+              stats refresh 10s
+              stats auth {{ stats_user }}:{{ stats_pass }}
+
+          # ==========================================
+          # ВЕБ-ТРАФИК (HTTP / HTTPS)
+          # ==========================================
+          frontend web_http
+              bind *:80
+              default_backend web_80_workers
+
+          backend web_80_workers
+              balance roundrobin
+              server worker1 {{ worker_1_ip }}:80 check
+              server worker2 {{ worker_2_ip }}:80 check
+
+          frontend web_https
+              bind *:443
+              default_backend web_443_workers
+
+          backend web_443_workers
+              balance roundrobin
+              server worker1 {{ worker_1_ip }}:443 check
+              server worker2 {{ worker_2_ip }}:443 check
+
+          # ==========================================
+          # ПОЧТОВЫЙ ТРАФИК (SMTP / SUBMISSION / IMAPS)
+          # ==========================================
+          frontend mail_smtp_25
+              bind *:25
+              default_backend mail_25_workers
+
+          backend mail_25_workers
+              balance roundrobin
+              server mail1 {{ worker_1_ip }}:25 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:25 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+
+          frontend mail_smtps_465
+              bind *:465
+              default_backend mail_465_workers
+
+          backend mail_465_workers
+              balance roundrobin
+              server mail1 {{ worker_1_ip }}:465 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:465 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+
+          frontend mail_submission_587
+              bind *:587
+              default_backend mail_587_workers
+
+          backend mail_587_workers
+              balance roundrobin
+              server mail1 {{ worker_1_ip }}:587 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:587 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+
+          frontend mail_imaps_993
+              bind *:993
+              default_backend mail_993_workers
+
+          backend mail_993_workers
+              balance roundrobin
+              server mail1 {{ worker_1_ip }}:993 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:993 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+      notify: Restart HAProxy
+
+  handlers:
+    - name: Restart HAProxy
+      service:
+        name: haproxy
+        state: restarted
+        enabled: yes
