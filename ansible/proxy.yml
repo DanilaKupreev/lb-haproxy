@@ -1,29 +1,41 @@
 ---
-- name: Установка и настройка лёгкого прокси (Tinyproxy)
+- name: Установка и настройка прокси (Tinyproxy) и DNS-резолвера (Unbound)
   hosts: lb
   become: yes
   vars:
+    lb_ip: "82.179.130.24"
     proxy_port: 8888
-    # Подсети, которым разрешено ходить в интернет через этот прокси
+    dns_port: 53
+    # Подсети, которым разрешено ходить через прокси и DNS
     proxy_allowed_cidrs:
       - "192.168.22.0/24"
       - "172.18.40.0/24"
       - "10.100.10.0/24"
 
   tasks:
-    - name: Установка Tinyproxy
+    - name: Установка Tinyproxy и Unbound (DNS с поддержкой DNSSEC)
       apt:
-        name: tinyproxy
+        name:
+          - tinyproxy
+          - unbound
         state: present
         update_cache: yes
 
-    - name: Открыть порт прокси (8888) только для внутренних подсетей
+    - name: Открыть порт Tinyproxy (8888 TCP) для внутренних подсетей
       ufw:
         rule: allow
         port: "{{ proxy_port }}"
         proto: tcp
         src: "{{ item }}"
       loop: "{{ proxy_allowed_cidrs }}"
+
+    - name: Открыть порт DNS (53 TCP и UDP) для внутренних подсетей
+      ufw:
+        rule: allow
+        port: "{{ dns_port }}"
+        proto: "{{ item.1 }}"
+        src: "{{ item.0 }}"
+      loop: "{{ proxy_allowed_cidrs | product(['tcp', 'udp']) | list }}"
 
     - name: Конфигурация Tinyproxy
       copy:
@@ -48,9 +60,29 @@
           ConnectPort 80
       notify: Restart Tinyproxy
 
+    - name: Конфигурация Unbound (DNSSEC для 22-го VLAN)
+      copy:
+        dest: /etc/unbound/unbound.conf.d/lan-dns.conf
+        content: |
+          server:
+              interface: {{ lb_ip }}
+              access-control: 127.0.0.0/8 allow
+              {% for cidr in proxy_allowed_cidrs %}
+              access-control: {{ cidr }} allow
+              {% endfor %}
+              access-control: 0.0.0.0/0 refuse
+              qname-minimisation: yes
+              harden-dnssec-stripped: yes
+      notify: Restart Unbound
+
   handlers:
     - name: Restart Tinyproxy
       service:
         name: tinyproxy
+        state: restarted
+        enabled: yes
+    - name: Restart Unbound
+      service:
+        name: unbound
         state: restarted
         enabled: yes
