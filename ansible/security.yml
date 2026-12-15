@@ -1,0 +1,97 @@
+---
+- name: Базовая безопасность и настройка сети (UFW + Fail2ban + Sysctl)
+  hosts: lb
+  become: yes
+  vars:
+    # Публичные порты, открытые для всего интернета
+    public_ports:
+      - "80"
+      - "443"
+
+    # Доверенные подсети для управления по SSH
+    admin_cidrs:
+      - "172.18.40.0/24"
+      - "10.100.10.0/24"
+
+  tasks:
+    - name: Обновление кэша и установка пакетов безопасности
+      apt:
+        update_cache: yes
+        name:
+          - ufw
+          - fail2ban
+          - curl
+          - htop
+        state: present
+
+    - name: Сброс старых правил UFW перед чистой настройкой
+      ufw:
+        state: reset
+
+    - name: Разрешить SSH (22) ТОЛЬКО из доверенных подсетей
+      ufw:
+        rule: allow
+        port: "22"
+        proto: tcp
+        src: "{{ item }}"
+      loop: "{{ admin_cidrs }}"
+
+    - name: Разрешить 80 и 443 наружу для всех
+      ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: "{{ public_ports }}"
+
+    - name: Включить UFW (блокировать всё остальное входящее, разрешить исходящее)
+      ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    - name: Сетевой тюнинг ядра (защита от SYN-флуда и спуфинга)
+      sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: yes
+        sysctl_file: /etc/sysctl.d/99-security.conf
+      loop:
+        - { key: "net.ipv4.tcp_syncookies", value: "1" }
+        - { key: "net.ipv4.conf.all.rp_filter", value: "1" }
+        - { key: "net.ipv4.conf.default.rp_filter", value: "1" }
+        - { key: "net.ipv4.conf.all.accept_redirects", value: "0" }
+        - { key: "net.ipv4.conf.all.send_redirects", value: "0" }
+        - { key: "net.ipv4.icmp_echo_ignore_broadcasts", value: "1" }
+
+    - name: Запретить прямой вход по SSH для пользователя root
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PermitRootLogin'
+        line: 'PermitRootLogin no'
+      notify: Restart SSH
+
+    - name: Настроить и запустить Fail2ban для SSH
+      copy:
+        dest: /etc/fail2ban/jail.local
+        content: |
+          [sshd]
+          enabled = true
+          port = 22
+          filter = sshd
+          logpath = /var/log/auth.log
+          maxretry = 5
+          bantime = 3600
+      notify: Restart Fail2ban
+
+  handlers:
+    - name: Restart SSH
+      service:
+        name: ssh
+        state: restarted
+
+    - name: Restart Fail2ban
+      service:
+        name: fail2ban
+        state: restarted
+        enabled: yes
