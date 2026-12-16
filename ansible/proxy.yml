@@ -3,7 +3,7 @@
   hosts: lb
   become: yes
   vars:
-    lb_ip: "82.179.130.24"
+    lb_ip: "82.179.130.25"
     proxy_port: 8888
     dns_port: 53
     # Подсети, которым разрешено ходить через прокси и DNS
