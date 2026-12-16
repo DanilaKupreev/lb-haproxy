@@ -3,6 +3,8 @@
   hosts: lb
   become: yes
   vars:
+    mail_domain: "mail.edu.tversu.ru"
+    letsencrypt_email: "admin@edu.tversu.ru"
     # IP-адреса твоих двух воркеров
     worker_1_ip: "192.168.22.43"
     worker_2_ip: "192.168.22.42"
@@ -30,9 +32,11 @@
     stats_pass: "HaproxyZT,e"
 
   tasks:
-    - name: Установка HAProxy
+    - name: Установка HAProxy и Цертбота
       apt:
-        name: haproxy
+        name:
+          - haproxy
+          - certbot
         state: present
         update_cache: yes
 
@@ -51,6 +55,70 @@
         src: "{{ item }}"
       loop: "{{ admin_cidrs }}"
 
+    - name: Создание директории для сертификатов HAProxy
+      file:
+        path: /etc/haproxy/certs
+        state: directory
+        mode: '0700'
+
+    - name: Проверка наличия выпущенного сертификата Let's Encrypt
+      stat:
+        path: "/etc/letsencrypt/live/{{ mail_domain }}/fullchain.pem"
+      register: le_cert
+
+    - name: Остановка HAProxy перед первичным выпуском сертификата
+      service:
+        name: haproxy
+        state: stopped
+      when: not le_cert.stat.exists
+
+    - name: Первичный выпуск сертификата Let's Encrypt
+      command: >
+        certbot certonly --standalone
+        --non-interactive --agree-tos
+        --email {{ letsencrypt_email }}
+        -d {{ mail_domain }}
+      environment:
+        # Раскомментируйте две строки ниже, если lb-proxy-01 выходит в мир через локальный прокси:
+        # http_proxy: "http://127.0.0.1:{{ proxy_port | default(8888) }}"
+        # https_proxy: "http://127.0.0.1:{{ proxy_port | default(8888) }}"
+      when: not le_cert.stat.exists
+      register: certbot_result
+      retries: 3
+      delay: 10
+      until: certbot_result.rc == 0
+
+
+    - name: Переключение автопродления Certbot на порт 8880 (чтобы не останавливать HAProxy)
+      lineinfile:
+        path: "/etc/letsencrypt/renewal/{{ mail_domain }}.conf"
+        insertafter: "^authenticator = standalone"
+        line: "http01_port = 8880"
+        state: present
+
+    - name: Создание deploy-хука для сборки mail.pem и перезагрузки HAProxy
+      copy:
+        dest: /etc/letsencrypt/renewal-hooks/deploy/haproxy.sh
+        mode: '0755'
+        content: |
+          #!/bin/bash
+          cat /etc/letsencrypt/live/{{ mail_domain }}/fullchain.pem /etc/letsencrypt/live/{{ mail_domain }}/privkey.pem > /etc/haproxy/certs/mail.pem
+          chmod 600 /etc/haproxy/certs/mail.pem
+          systemctl reload haproxy
+
+    - name: Сборка первичного PEM-файла для HAProxy
+      shell: >
+        cat /etc/letsencrypt/live/{{ mail_domain }}/fullchain.pem
+        /etc/letsencrypt/live/{{ mail_domain }}/privkey.pem
+        > /etc/haproxy/certs/mail.pem
+      args:
+        creates: /etc/haproxy/certs/mail.pem
+
+    - name: Установка прав на mail.pem
+      file:
+        path: /etc/haproxy/certs/mail.pem
+        mode: '0600'
+
     - name: Генерация конфигурации /etc/haproxy/haproxy.cfg
       copy:
         dest: /etc/haproxy/haproxy.cfg
@@ -65,6 +133,8 @@
               user haproxy
               group haproxy
               daemon
+              ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
+              ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
 
           defaults
               log     global
@@ -76,7 +146,7 @@
               timeout server  5m
 
           # ==========================================
-          # ВЕБ-СТАТИСТИКА (http://82.179.130)
+          # ВЕБ-СТАТИСТИКА (http://{{ ansible_default_ipv4.address }}:8404/stats)
           # ==========================================
           listen stats
               bind *:8404
@@ -87,28 +157,41 @@
               stats auth {{ stats_user }}:{{ stats_pass }}
 
           # ==========================================
-          # ВЕБ-ТРАФИК (HTTP / HTTPS)
+          # ВЕБ-ТРАФИК (HTTP -> HTTPS + SSL Termination)
           # ==========================================
           frontend web_http
               bind *:80
+              mode http
+              option httplog
+              acl is_acme path_beg /.well-known/acme-challenge/
+              use_backend letsencrypt_backend if is_acme
+              http-request redirect scheme https code 301 unless is_acme
+
+          backend letsencrypt_backend
+              mode http
+              server certbot 127.0.0.1:8880
+
+          frontend web_https
+              bind *:443 ssl crt /etc/haproxy/certs/mail.pem
+              mode http
+              option httplog
+              option forwardfor
+              http-request set-header X-Forwarded-Proto https
               default_backend web_80_workers
 
           backend web_80_workers
-              balance roundrobin
-              server worker1 {{ worker_1_ip }}:80 check
-              server worker2 {{ worker_2_ip }}:80 check
-
-          frontend web_https
-              bind *:443
-              default_backend web_443_workers
-
-          backend web_443_workers
-              balance roundrobin
-              server worker1 {{ worker_1_ip }}:443 check
-              server worker2 {{ worker_2_ip }}:443 check
+              mode http
+              balance source
+              option httpchk
+              http-check send meth GET uri /sso/login ver HTTP/1.1 hdr Host {{ mail_domain }}
+              http-check expect status 200
+              server worker1 {{ worker_1_ip }}:80 check inter 5s fall 3 rise 2
+              server worker2 {{ worker_2_ip }}:80 check inter 5s fall 3 rise 2
 
           # ==========================================
           # ПОЧТОВЫЙ ТРАФИК (SMTP / SUBMISSION / IMAPS)
+          # Проверка состояния отслеживается через web_80_workers (track),
+          # чтобы не забивать логи front-1 пустыми TCP-проверками на 25 порт
           # ==========================================
           frontend mail_smtp_25
               bind *:25
@@ -116,8 +199,8 @@
 
           backend mail_25_workers
               balance roundrobin
-              server mail1 {{ worker_1_ip }}:25 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
-              server mail2 {{ worker_2_ip }}:25 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail1 {{ worker_1_ip }}:25 track web_80_workers/worker1 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:25 track web_80_workers/worker2 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
 
           frontend mail_smtps_465
               bind *:465
@@ -125,8 +208,8 @@
 
           backend mail_465_workers
               balance roundrobin
-              server mail1 {{ worker_1_ip }}:465 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
-              server mail2 {{ worker_2_ip }}:465 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail1 {{ worker_1_ip }}:465 track web_80_workers/worker1 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:465 track web_80_workers/worker2 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
 
           frontend mail_submission_587
               bind *:587
@@ -134,8 +217,8 @@
 
           backend mail_587_workers
               balance roundrobin
-              server mail1 {{ worker_1_ip }}:587 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
-              server mail2 {{ worker_2_ip }}:587 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail1 {{ worker_1_ip }}:587 track web_80_workers/worker1 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:587 track web_80_workers/worker2 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
 
           frontend mail_imaps_993
               bind *:993
@@ -143,9 +226,15 @@
 
           backend mail_993_workers
               balance roundrobin
-              server mail1 {{ worker_1_ip }}:993 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
-              server mail2 {{ worker_2_ip }}:993 check {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail1 {{ worker_1_ip }}:993 track web_80_workers/worker1 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
+              server mail2 {{ worker_2_ip }}:993 track web_80_workers/worker2 {{ 'send-proxy-v2' if mail_proxy_protocol else '' }}
       notify: Restart HAProxy
+
+    - name: Запуск и включение автозапуска HAProxy
+      service:
+        name: haproxy
+        state: started
+        enabled: yes
 
   handlers:
     - name: Restart HAProxy
